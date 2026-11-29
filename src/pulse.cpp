@@ -14,7 +14,7 @@
 
 int Pulse::init(SubscriptionType subscriptionType,
 				pa_subscription_mask_t pa_subscriptionType, EventType eventType,
-				char **ignoredSourceOutputs) {
+				char **ignoredSourceOutputs, bool checkSinkState) {
 	pa_threaded_mainloop *mainloop = getMainLoop();
 	pa_mainloop_api *mainloop_api = getMainLoopApi(mainloop);
 	if (pa_threaded_mainloop_start(mainloop)) {
@@ -22,14 +22,26 @@ int Pulse::init(SubscriptionType subscriptionType,
 		return 1;
 	}
 	connect(mainloop, mainloop_api, subscriptionType, pa_subscriptionType,
-			eventType, ignoredSourceOutputs);
+			eventType, ignoredSourceOutputs, checkSinkState);
 	return 0;
+}
+
+void Pulse::sink_info_callback(pa_context *, const pa_sink_info *i, int,
+							   void *userdata) {
+	Data *data = (Data *)userdata;
+	if (i && i->state == PA_SINK_RUNNING)
+		data->runningSinks.insert(i->index);
+	pa_threaded_mainloop_signal(data->mainloop, 0);
 }
 
 void Pulse::sink_input_info_callback(pa_context *, const pa_sink_input_info *i,
 									 int, void *userdata) {
 	Data *data = (Data *)userdata;
-	if (i && !i->corked && i->client != PA_INVALID_INDEX)
+	// An uncorked stream is not necessarily playing: PipeWire pauses streams
+	// that stop sending data (e.g. speech-dispatcher) without corking them,
+	// and lets the sink go idle. So also require the sink to be running.
+	if (i && !i->corked && i->client != PA_INVALID_INDEX &&
+		(!data->checkSinkState || data->runningSinks.count(i->sink)))
 		data->activeSink = true;
 	pa_threaded_mainloop_signal(data->mainloop, 0);
 }
@@ -67,6 +79,17 @@ void Pulse::getRunning(EventType eventType, Data *data, pa_context *context) {
 	switch (eventType) {
 	case EVENT_TYPE_DRY_SINK:
 		data->activeSink = false;
+		if (data->checkSinkState) {
+			data->runningSinks.clear();
+			pa_operation *sinkOp = pa_context_get_sink_info_list(
+				context, sink_info_callback, data);
+			if (!sinkOp) {
+				pa_threaded_mainloop_unlock(data->mainloop);
+				fprintf(stderr, "Operation failed!\n");
+				return;
+			}
+			waitForOperation(data, sinkOp);
+		}
 		op = pa_context_get_sink_input_info_list(
 			context, sink_input_info_callback, data);
 		break;
@@ -85,11 +108,16 @@ void Pulse::getRunning(EventType eventType, Data *data, pa_context *context) {
 		fprintf(stderr, "Operation failed!\n");
 		return;
 	}
+	waitForOperation(data, op);
+	pa_threaded_mainloop_unlock(data->mainloop);
+}
+
+// Must be called with the mainloop locked
+void Pulse::waitForOperation(Data *data, pa_operation *op) {
 	while (pa_operation_get_state(op) == PA_OPERATION_RUNNING) {
 		pa_threaded_mainloop_wait(data->mainloop);
 	}
 	pa_operation_unref(op);
-	pa_threaded_mainloop_unlock(data->mainloop);
 }
 
 void Pulse::subscribe_callback(pa_context *, pa_subscription_event_type_t type,
@@ -97,6 +125,9 @@ void Pulse::subscribe_callback(pa_context *, pa_subscription_event_type_t type,
 	Data *data = (Data *)userdata;
 	EventType eventType;
 	switch (type & PA_SUBSCRIPTION_EVENT_FACILITY_MASK) {
+	// Sink state changes (e.g. RUNNING -> IDLE) affect whether its inputs
+	// count as active
+	case PA_SUBSCRIPTION_EVENT_SINK:
 	case PA_SUBSCRIPTION_EVENT_SINK_INPUT:
 		eventType = EVENT_TYPE_DRY_SINK;
 		break;
@@ -175,9 +206,11 @@ void Pulse::connect(pa_threaded_mainloop *mainloop,
 					pa_mainloop_api *mainloop_api,
 					SubscriptionType subscriptionType,
 					pa_subscription_mask_t pa_subscriptionType,
-					EventType eventType, char **ignoredSourceOutputs) {
-	Data *data = new Data(mainloop, mainloop_api, subscriptionType,
-						  pa_subscriptionType, eventType, ignoredSourceOutputs);
+					EventType eventType, char **ignoredSourceOutputs,
+					bool checkSinkState) {
+	Data *data =
+		new Data(mainloop, mainloop_api, subscriptionType, pa_subscriptionType,
+				 eventType, ignoredSourceOutputs, checkSinkState);
 
 	pa_context *context = getContext(mainloop, mainloop_api, data);
 
@@ -185,28 +218,33 @@ void Pulse::connect(pa_threaded_mainloop *mainloop,
 		if (data->failed) {
 			context = getContext(data->mainloop, data->mainloop_api, data);
 		}
-		switch (data->eventCalled) {
+
+		// Take the pending event under the lock, and clear it *before*
+		// querying. Events that arrive while we query (e.g. a sink switching
+		// to RUNNING right after a new sink input appeared) then trigger
+		// another pass instead of being overwritten.
+		pa_threaded_mainloop_lock(mainloop);
+		while (data->eventCalled == EVENT_TYPE_NONE && !data->failed) {
+			pa_threaded_mainloop_wait(mainloop);
+		}
+		EventType event = data->eventCalled;
+		data->eventCalled = EVENT_TYPE_NONE;
+		pa_threaded_mainloop_unlock(mainloop);
+
+		switch (event) {
 		case EVENT_TYPE_IDLE:
 		case EVENT_TYPE_DRY_BOTH:
 			getRunning(EVENT_TYPE_DRY_SINK, data, context);
 			getRunning(EVENT_TYPE_DRY_SOURCE, data, context);
 			data->handleAction();
-			data->eventCalled = EVENT_TYPE_NONE;
 			break;
 		case EVENT_TYPE_DRY_SINK:
-			getRunning(data->eventCalled, data, context);
-			data->handleAction();
-			data->eventCalled = EVENT_TYPE_NONE;
-			break;
 		case EVENT_TYPE_DRY_SOURCE:
-			getRunning(data->eventCalled, data, context);
+			getRunning(event, data, context);
 			data->handleAction();
-			data->eventCalled = EVENT_TYPE_NONE;
 			break;
 		case EVENT_TYPE_NONE:
-			pa_threaded_mainloop_lock(mainloop);
-			pa_threaded_mainloop_wait(mainloop);
-			pa_threaded_mainloop_unlock(mainloop);
+			// Connection failed; reconnect at the top of the loop
 			break;
 		}
 	}
