@@ -12,9 +12,14 @@ class Pulse {
   public:
 	int init(SubscriptionType subscriptionType,
 			 pa_subscription_mask_t pa_subscriptionType, EventType eventType,
-			 char **ignoredSourceOutputs);
+			 char **ignoredSourceOutputs, bool checkSinkState);
 
   private:
+	static void sink_info_callback(pa_context *, const pa_sink_info *i, int,
+								   void *userdata);
+
+	static void waitForOperation(Data *data, pa_operation *op);
+
 	static void sink_input_info_callback(pa_context *,
 										 const pa_sink_input_info *i, int,
 										 void *userdata);
@@ -38,7 +43,8 @@ class Pulse {
 	void connect(pa_threaded_mainloop *mainloop, pa_mainloop_api *mainloop_api,
 				 SubscriptionType subscriptionType,
 				 pa_subscription_mask_t pa_subscriptionType,
-				 EventType eventType, char **ignoredSourceOutputs);
+				 EventType eventType, char **ignoredSourceOutputs,
+				 bool checkSinkState);
 
 	pa_threaded_mainloop *getMainLoop();
 

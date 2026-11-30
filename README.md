@@ -63,6 +63,17 @@ Monitor sinks: will print `RUNNING` or `NOT RUNNING`
 sway-audio-idle-inhibit --dry-print-sink
 ```
 
+### Idle and suspended sinks
+
+A sink input only counts as playing if it is uncorked *and* its sink is
+running. Some applications (e.g. speech-dispatcher) keep a stream open and
+uncorked while producing no audio. PipeWire pauses such streams on the server
+side and lets the sink go idle/suspended, but the stream still reports itself
+as uncorked. Checking the sink state stops these streams from inhibiting idle.
+
+To restore the old behaviour of counting every uncorked sink input, pass
+`--no-sink-state-check`.
+
 ## Waybar Integration
 
 A custom waybar module can be used to display an icon when any application is

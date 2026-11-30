@@ -2,6 +2,7 @@
 
 #include <pulse/context.h>
 #include <pulse/thread-mainloop.h>
+#include <set>
 
 #include "idle.hpp"
 
@@ -38,6 +39,11 @@ struct Data {
 
 	char **ignoredSourceOutputs;
 
+	// Only count sink inputs whose sink is actually running. Audio servers
+	// like PipeWire pause idle streams server-side without corking them.
+	bool checkSinkState;
+	set<uint32_t> runningSinks;
+
 	Idle *idle = NULL;
 
 	bool failed = false;
@@ -45,7 +51,7 @@ struct Data {
 	Data(pa_threaded_mainloop *mainloop, pa_mainloop_api *mainloop_api,
 		 SubscriptionType subscriptionType,
 		 pa_subscription_mask_t pa_subscriptionType, EventType eventType,
-		 char **ignoredSourceOutputs);
+		 char **ignoredSourceOutputs, bool checkSinkState);
 
 	void quit(int returnValue = 0);
 
